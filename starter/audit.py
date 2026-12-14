@@ -1,4 +1,4 @@
-"""CP1 · Kiểm toán hiệu năng theo lát cắt (slice) và chống rò rỉ cảnh video (scene leakage)."""
+﻿"""CP1 · Kiểm toán hiệu năng theo lát cắt (slice) và chống rò rỉ cảnh video (scene leakage)."""
 from __future__ import annotations
 
 import numpy as np
@@ -11,17 +11,27 @@ def optimism_gap(honest_recall: float, leaky_recall: float) -> float:
     Giá trị dương nghĩa là bản chia sai theo khung (leaky) đang báo điểm ảo cao hơn thực tế.
     Ví dụ: honest_recall = 0.42, leaky_recall = 0.68 -> trả về +0.26.
     """
-    return float(honest_recall) - float(leaky_recall)
+    return float(leaky_recall) - float(honest_recall)
 
 
 def _binary_prf(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
     tp = int(np.sum((y_true == 1) & (y_pred == 1)))
     fp = int(np.sum((y_true == 0) & (y_pred == 1)))
     fn = int(np.sum((y_true == 1) & (y_pred == 0)))
-    prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-    rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
-    return {"precision": float(prec), "recall": float(rec), "f1": float(f1), "count": int(len(y_true))}
+
+    precision = tp / (tp + fp) if tp + fp > 0 else 0.0
+    recall = tp / (tp + fn) if tp + fn > 0 else 0.0
+    f1 = (
+        2.0 * precision * recall / (precision + recall)
+        if precision + recall > 0 else 0.0
+    )
+
+    return {
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1": float(f1),
+        "count": int(len(y_true)),
+    }
 
 
 def slice_metrics(
@@ -47,10 +57,42 @@ def slice_metrics(
         Nếu day_clear có recall 0.90 (100 mẫu) và night_rain có recall 0.40 (10 mẫu), các lát cắt khác rỗng:
         overall recall gần 0.855, nhưng macro_recall = 0.65 và per_slice["night_rain"]["recall"] = 0.40.
     """
-    raise NotImplementedError("TODO CP1: slice_metrics")
+    y_true = np.asarray(y_true).reshape(-1)
+    y_score = np.asarray(y_score).reshape(-1)
+    slice_ids = np.asarray(slice_ids).reshape(-1)
+
+    if not (len(y_true) == len(y_score) == len(slice_ids)):
+        raise ValueError("y_true, y_score và slice_ids phải cùng độ dài")
+
+    y_pred = (y_score >= threshold).astype(int)
+
+    overall = _binary_prf(y_true, y_pred)
+    per_slice = {}
+
+    recalls = []
+
+    for slice_id, slice_name in enumerate(SLICE_NAMES):
+        mask = slice_ids == slice_id
+
+        metrics = _binary_prf(y_true[mask], y_pred[mask])
+        per_slice[slice_name] = metrics
+
+        if metrics["count"] > 0:
+            recalls.append(metrics["recall"])
+
+    macro_recall = float(np.mean(recalls)) if recalls else 0.0
+
+    return {
+        "overall": overall,
+        "per_slice": per_slice,
+        "macro_recall": macro_recall,
+    }
 
 
-def check_scene_leakage(train_scenes: np.ndarray, val_scenes: np.ndarray) -> dict:
+def check_scene_leakage(
+    train_scenes: np.ndarray,
+    val_scenes: np.ndarray,
+) -> dict:
     """Kiểm tra rò rỉ cảnh video (scene_id xuất hiện ở cả tập huấn luyện và tập kiểm định).
 
     Trả về dict:
@@ -63,10 +105,35 @@ def check_scene_leakage(train_scenes: np.ndarray, val_scenes: np.ndarray) -> dic
         train_scenes = [10, 10, 11], val_scenes = [10, 12, 12, 13]
         -> shared_scene_count = 1, leaked_val_frames = 1, leaked_val_ratio = 0.25, has_leakage = True.
     """
-    raise NotImplementedError("TODO CP1: check_scene_leakage")
+    train_scenes = np.asarray(train_scenes).reshape(-1)
+    val_scenes = np.asarray(val_scenes).reshape(-1)
+
+    shared_scenes = np.intersect1d(
+        np.unique(train_scenes),
+        np.unique(val_scenes),
+    )
+
+    leaked_mask = np.isin(val_scenes, shared_scenes)
+    leaked_val_frames = int(np.sum(leaked_mask))
+
+    leaked_val_ratio = (
+        leaked_val_frames / len(val_scenes)
+        if len(val_scenes) > 0 else 0.0
+    )
+
+    return {
+        "shared_scene_count": int(len(shared_scenes)),
+        "leaked_val_frames": leaked_val_frames,
+        "leaked_val_ratio": float(leaked_val_ratio),
+        "has_leakage": bool(len(shared_scenes) > 0),
+    }
 
 
-def group_scene_split(scene_ids: np.ndarray, val_ratio: float = 0.25, seed: int = 0) -> np.ndarray:
+def group_scene_split(
+    scene_ids: np.ndarray,
+    val_ratio: float = 0.25,
+    seed: int = 0,
+) -> np.ndarray:
     """Chia tập kiểm định theo đơn vị cảnh (scene_id) sao cho không cảnh nào bị xẻ đôi.
 
     Quy tắc tất định:
@@ -76,4 +143,21 @@ def group_scene_split(scene_ids: np.ndarray, val_ratio: float = 0.25, seed: int 
            (nếu len(unique_scenes) == 1 thì n_val = 1; nếu len(unique_scenes) > 1 thì chặn trên n_val <= len(unique_scenes) - 1).
         4. Trả về mảng bool `val_mask` cùng chiều với `scene_ids` (True nếu mẫu thuộc cảnh kiểm định).
     """
-    raise NotImplementedError("TODO CP1: group_scene_split")
+    scene_ids = np.asarray(scene_ids).reshape(-1)
+    unique_scenes = np.unique(scene_ids)
+
+    n_scenes = len(unique_scenes)
+
+    if n_scenes == 0:
+        return np.zeros(len(scene_ids), dtype=bool)
+
+    n_val = max(1, int(round(n_scenes * val_ratio)))
+
+    if n_scenes > 1:
+        n_val = min(n_val, n_scenes - 1)
+
+    rng = np.random.default_rng(seed)
+    shuffled_scenes = rng.permutation(unique_scenes)
+    val_scenes = shuffled_scenes[:n_val]
+
+    return np.isin(scene_ids, val_scenes)

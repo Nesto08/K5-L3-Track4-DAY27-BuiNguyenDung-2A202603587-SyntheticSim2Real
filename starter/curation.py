@@ -10,7 +10,18 @@ def cosine_sim_matrix(A: np.ndarray, B: np.ndarray) -> np.ndarray:
     An toàn với vector không (chia cho max(||v||_2, 1e-12)).
     Ví dụ: A = [[1, 0]], B = [[1, 1], [0, 2]] -> [[0.707107, 0.0]].
     """
-    raise NotImplementedError("TODO CP3: cosine_sim_matrix")
+    A = np.asarray(A, dtype=float)
+    B = np.asarray(B, dtype=float)
+
+    if A.ndim != 2 or B.ndim != 2:
+        raise ValueError("A and B must be 2D arrays")
+    if A.shape[1] != B.shape[1]:
+        raise ValueError("A and B must have the same feature dimension")
+
+    norm_a = np.maximum(np.linalg.norm(A, axis=1, keepdims=True), 1e-12)
+    norm_b = np.maximum(np.linalg.norm(B, axis=1, keepdims=True), 1e-12)
+
+    return (A / norm_a) @ (B / norm_b).T
 
 
 def dedup_and_decontaminate(
@@ -32,7 +43,53 @@ def dedup_and_decontaminate(
     Trả về `(final_keep_mask, stats)` với `stats` gồm:
         `candidates_in`, `dropped_val_leak`, `dropped_duplicate`, `kept_final`.
     """
-    raise NotImplementedError("TODO CP3: dedup_and_decontaminate")
+    embs = np.asarray(embs, dtype=float)
+    candidate_mask = np.asarray(candidate_mask, dtype=bool).reshape(-1)
+    val_embs = np.asarray(val_embs, dtype=float)
+
+    if embs.ndim != 2 or val_embs.ndim != 2:
+        raise ValueError("embs and val_embs must be 2D arrays")
+    if len(candidate_mask) != len(embs):
+        raise ValueError("candidate_mask length must match embs")
+    if embs.shape[1] != val_embs.shape[1]:
+        raise ValueError("Embedding dimensions must match")
+
+    candidates = np.flatnonzero(candidate_mask)
+    final_keep = np.zeros(len(embs), dtype=bool)
+
+    dropped_val_leak = 0
+    dropped_duplicate = 0
+    kept_indices = []
+
+    # First remove samples leaking into the real validation set.
+    if len(candidates) > 0 and len(val_embs) > 0:
+        similarities = cosine_sim_matrix(embs[candidates], val_embs)
+        leaked = np.max(similarities, axis=1) >= leak_thresh
+        dropped_val_leak = int(np.sum(leaked))
+        candidates = candidates[~leaked]
+
+    # Then perform greedy deduplication in ascending index order.
+    for idx in candidates:
+        if kept_indices:
+            previous = embs[np.asarray(kept_indices, dtype=int)]
+            similarities = cosine_sim_matrix(
+                embs[idx:idx + 1], previous
+            ).reshape(-1)
+
+            if np.any(similarities >= dup_thresh):
+                dropped_duplicate += 1
+                continue
+
+        kept_indices.append(int(idx))
+        final_keep[idx] = True
+
+    stats = {
+        "candidates_in": int(np.sum(candidate_mask)),
+        "dropped_val_leak": dropped_val_leak,
+        "dropped_duplicate": dropped_duplicate,
+        "kept_final": int(np.sum(final_keep)),
+    }
+    return final_keep, stats
 
 
 def effective_sample_size(weights: np.ndarray) -> float:
@@ -42,7 +99,20 @@ def effective_sample_size(weights: np.ndarray) -> float:
     tổng số lượt mẫu = 1180, nhưng sum(w^2) = 980 + 2000 = 2980 -> ESS = 1180^2 / 2980 ≈ 467.25.
     Trả về 0.0 nếu mảng rỗng hoặc tổng trọng số <= 0.
     """
-    raise NotImplementedError("TODO CP3: effective_sample_size")
+    weights = np.asarray(weights, dtype=float).reshape(-1)
+
+    if np.any(~np.isfinite(weights)):
+        raise ValueError("weights must be finite")
+    if np.any(weights < 0):
+        raise ValueError("weights must be non-negative")
+
+    total = float(np.sum(weights))
+    squared_total = float(np.sum(weights ** 2))
+
+    if len(weights) == 0 or total <= 0.0 or squared_total <= 0.0:
+        return 0.0
+
+    return float(total ** 2 / squared_total)
 
 
 def select_informative_budget(
@@ -66,4 +136,57 @@ def select_informative_budget(
            theo `u_i` GIẢM DẦN (hoà thì chỉ số `i` nhỏ hơn đứng trước).
         5. Trả về mảng bool `selected_mask` dài bằng `len(labels)`.
     """
-    raise NotImplementedError("TODO CP3: select_informative_budget")
+    labels = np.asarray(labels).reshape(-1)
+    v1_probs = np.asarray(v1_probs, dtype=float).reshape(-1)
+    keep_mask = np.asarray(keep_mask, dtype=bool).reshape(-1)
+
+    if not (len(labels) == len(v1_probs) == len(keep_mask)):
+        raise ValueError("Input arrays must have equal lengths")
+    if not np.all(np.isfinite(v1_probs)):
+        raise ValueError("v1_probs must be finite")
+    if np.any((v1_probs < 0.0) | (v1_probs > 1.0)):
+        raise ValueError("v1_probs must be in [0, 1]")
+
+    selected_mask = np.zeros(len(labels), dtype=bool)
+    budget_k = max(0, int(budget_k))
+    candidates = np.flatnonzero(keep_mask)
+
+    if budget_k == 0 or len(candidates) == 0:
+        return selected_mask
+
+    if len(candidates) <= budget_k:
+        selected_mask[candidates] = True
+        return selected_mask
+
+    uncertainty = 1.0 - np.abs(2.0 * v1_probs - 1.0)
+
+    pos = [int(i) for i in candidates if labels[i] == 1]
+    neg = [int(i) for i in candidates if labels[i] == 0]
+
+    pos.sort(key=lambda i: (-uncertainty[i], i))
+    neg.sort(key=lambda i: (-uncertainty[i], i))
+
+    ratio = float(np.clip(min_class_ratio, 0.0, 1.0))
+    q = int(np.floor(budget_k * ratio))
+
+    chosen = []
+    chosen_set = set()
+
+    # Satisfy the minimum quota for each class first.
+    for group in (pos, neg):
+        for idx in group[:q]:
+            if len(chosen) < budget_k and idx not in chosen_set:
+                chosen.append(idx)
+                chosen_set.add(idx)
+
+    # Fill the remaining budget by descending uncertainty.
+    remaining = [
+        int(i) for i in candidates if int(i) not in chosen_set
+    ]
+    remaining.sort(key=lambda i: (-uncertainty[i], i))
+
+    slots = budget_k - len(chosen)
+    chosen.extend(remaining[:slots])
+
+    selected_mask[np.asarray(chosen, dtype=int)] = True
+    return selected_mask
